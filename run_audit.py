@@ -5,6 +5,7 @@ import auditor_bootstrap  # noqa: F401
 from auditor import audit_mcp_file
 from engine import scan_python_project
 from gate import evaluate_gate
+from html_report import render_html_report
 from models import Finding
 from runner import run_dynamic_redteam_audit
 from sarif import findings_to_sarif
@@ -70,6 +71,7 @@ def main() -> int:
     parser.add_argument("--out", default="outputs/audit_report.json", help="Output JSON report path")
     parser.add_argument("--md-out", default="outputs/audit_report.md", help="Output Markdown report path")
     parser.add_argument("--sarif-out", default="outputs/audit_report.sarif", help="Output SARIF 2.1.0 report path")
+    parser.add_argument("--html-out", default="outputs/audit_report.html", help="Output HTML report path")
     parser.add_argument("--fail-on", default="high", choices=["low", "medium", "high", "critical"])
     parser.add_argument("--dynamic", action="store_true", help="Run dynamic adversarial red-team probes")
     args = parser.parse_args()
@@ -88,6 +90,10 @@ def main() -> int:
     out_sarif = Path(args.sarif_out)
     out_sarif.parent.mkdir(parents=True, exist_ok=True)
     out_sarif.write_text(json.dumps(findings_to_sarif(findings), indent=2), encoding="utf-8")
+
+    out_html = Path(args.html_out)
+    out_html.parent.mkdir(parents=True, exist_ok=True)
+    out_html.write_text(render_html_report(report, findings, str(target_path)), encoding="utf-8")
 
     print(f"Audit complete | gate_passed={passed} | total={report['total_findings']} | blocking={report['blocking_findings']}")
     return 0 if passed else 1

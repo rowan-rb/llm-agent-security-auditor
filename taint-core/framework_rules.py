@@ -3,6 +3,13 @@ from typing import Callable, Optional
 import auditor_bootstrap  # noqa: F401
 from models import Finding
 from registry import get_rule
+from sandbox_rules import scan_sandbox_and_runtime_risks
+
+
+def _bitor_uses_tainted(expr: ast.AST, expr_uses_tainted: Callable[[ast.AST], Optional[str]]) -> Optional[str]:
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        return _bitor_uses_tainted(expr.left, expr_uses_tainted) or _bitor_uses_tainted(expr.right, expr_uses_tainted)
+    return expr_uses_tainted(expr)
 
 
 def scan_framework_constructs(
@@ -14,8 +21,18 @@ def scan_framework_constructs(
     expr_uses_tainted: Callable[[ast.AST], Optional[str]],
 ) -> list[Finding]:
     findings: list[Finding] = []
+    findings.extend(
+        scan_sandbox_and_runtime_risks(
+            node=node,
+            callee=callee,
+            rel_str=rel_str,
+            scope_name=scope_name,
+            tainted=tainted,
+            expr_uses_tainted=expr_uses_tainted,
+        )
+    )
 
-    # 1. LangChain prompt & chain builders
+    # 1. LangChain prompt, LCEL pipe chains, and .invoke/.ainvoke/.stream calls
     langchain_prompt_calls = (
         "SystemMessage",
         "HumanMessage",
@@ -29,7 +46,7 @@ def scan_framework_constructs(
                 candidate_exprs.append(kw.value)
         for expr in candidate_exprs:
             if isinstance(expr, (ast.JoinedStr, ast.BinOp, ast.List, ast.Tuple)):
-                hit = expr_uses_tainted(expr)
+                hit = _bitor_uses_tainted(expr, expr_uses_tainted)
                 if hit:
                     origin = tainted.get(hit, hit)
                     meta = get_rule("AGT-PROMPT-004")
@@ -52,12 +69,37 @@ def scan_framework_constructs(
                     )
                     break
 
+    if callee.endswith((".invoke", ".ainvoke", ".stream", ".batch")):
+        for arg in list(node.args) + [kw.value for kw in node.keywords]:
+            hit = _bitor_uses_tainted(arg, expr_uses_tainted)
+            if hit:
+                origin = tainted.get(hit, hit)
+                meta = get_rule("AGT-PROMPT-004")
+                findings.append(
+                    Finding(
+                        rule_id=meta.rule_id,
+                        title=f"Untrusted Input Passed to Chain Execution ({callee})",
+                        severity=meta.default_severity,
+                        category="Prompt & Chain Injection (LangChain LCEL)",
+                        owasp_agentic_2026=meta.owasp_agentic_2026,
+                        cwe_id=meta.cwe_id,
+                        file_path=rel_str,
+                        line_number=node.lineno,
+                        source=origin,
+                        sink=callee,
+                        call_chain=[origin, f"{scope_name}()", callee],
+                        summary=f"Untrusted source '{origin}' flows into '{callee}' without explicit trust boundary checks.",
+                        remediation="Validate and isolate untrusted user/RAG payloads before invoking LCEL chains or agent runnables.",
+                    )
+                )
+                break
+
     # 2. CrewAI Agent & Task constructors
     crewai_calls = ("Agent", "Task")
     if any(callee.endswith(c) for c in crewai_calls):
         for kw in node.keywords:
             if kw.arg in ("goal", "backstory", "description", "expected_output"):
-                hit = expr_uses_tainted(kw.value)
+                hit = _bitor_uses_tainted(kw.value, expr_uses_tainted)
                 if hit:
                     origin = tainted.get(hit, hit)
                     meta = get_rule("AGT-PROMPT-004")
@@ -122,7 +164,7 @@ def scan_framework_constructs(
     if any(callee.endswith(a) for a in autogen_calls):
         for kw in node.keywords:
             if kw.arg in ("system_message", "instruction") and isinstance(kw.value, (ast.JoinedStr, ast.BinOp)):
-                hit = expr_uses_tainted(kw.value)
+                hit = _bitor_uses_tainted(kw.value, expr_uses_tainted)
                 if hit:
                     origin = tainted.get(hit, hit)
                     meta = get_rule("AGT-PROMPT-004")

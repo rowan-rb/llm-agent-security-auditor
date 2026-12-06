@@ -94,6 +94,15 @@ def _expr_uses_tainted(
             return f"source:{node.id}"
         return None
 
+    if isinstance(node, ast.Attribute):
+        prefix_hit = _expr_uses_tainted(node.value, tainted_vars, func_summaries, import_map)
+        if prefix_hit:
+            return prefix_hit
+        dotted = _dotted_name(node)
+        if any(tok in dotted.lower() for tok in SOURCE_TOKENS):
+            return f"source:{dotted}"
+        return None
+
     if isinstance(node, ast.JoinedStr):
         for val in node.values:
             if isinstance(val, ast.FormattedValue):
@@ -201,7 +210,7 @@ def _collect_summaries(
                 summaries[qual] = fs
                 summaries[node.name] = fs
 
-    for _ in range(3):
+    for _ in range(4):
         for path, tree in trees.items():
             rel = path.relative_to(root)
             mod_prefix = ".".join(rel.with_suffix("").parts)
@@ -217,10 +226,12 @@ def _collect_summaries(
                 for stmt in ast.walk(node):
                     if isinstance(stmt, ast.Assign):
                         hit = _expr_uses_tainted(stmt.value, tainted | set(fs.params), summaries, imp)
-                        if hit:
-                            for target in stmt.targets:
-                                if isinstance(target, ast.Name):
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name):
+                                if hit:
                                     tainted.add(target.id)
+                                elif target.id in tainted:
+                                    tainted.remove(target.id)
 
                     elif isinstance(stmt, ast.Return) and stmt.value is not None:
                         for idx, p in enumerate(fs.params):
