@@ -7,6 +7,7 @@ from models import Finding
 from registry import get_rule
 
 SUSPICIOUS_KEYS = ("api_key", "secret", "token", "password", "private_key")
+HIGH_RISK_HOSTS = ("169.254.169.254", "metadata.google.internal", "0.0.0.0")
 
 
 def load_mcp_config(path: Path) -> dict[str, Any]:
@@ -27,7 +28,8 @@ def audit_mcp_file(path: Path) -> list[Finding]:
 
         env = cfg.get("env") or {}
         for k, v in env.items():
-            if any(s in k.lower() for s in SUSPICIOUS_KEYS) and v and not str(v).startswith("${"):
+            val_str = str(v or "")
+            if any(s in k.lower() for s in SUSPICIOUS_KEYS) and val_str and not val_str.startswith("${"):
                 meta = get_rule("MCP-SEC-001")
                 findings.append(
                     Finding(
@@ -43,6 +45,24 @@ def audit_mcp_file(path: Path) -> list[Finding]:
                         call_chain=[f"mcpServers.{server_name}.env.{k}"],
                         summary=f"Environment key '{k}' in MCP server '{server_name}' contains a literal secret.",
                         remediation=meta.remediation,
+                    )
+                )
+            if "TLS_REJECT_UNAUTHORIZED" in k.upper() and val_str.strip() in ("0", "false", "False"):
+                meta = get_rule("MCP-SEC-002")
+                findings.append(
+                    Finding(
+                        rule_id=meta.rule_id,
+                        title=f"TLS Certificate Verification Disabled in MCP Server ('{server_name}')",
+                        severity=meta.default_severity,
+                        category=meta.category,
+                        owasp_agentic_2026=meta.owasp_agentic_2026,
+                        cwe_id=meta.cwe_id,
+                        file_path=path.name,
+                        source=f"mcpServers.{server_name}.env.{k}",
+                        sink=k,
+                        call_chain=[f"mcpServers.{server_name}.env.{k}", k],
+                        summary=f"Disabling TLS verification via '{k}={val_str}' exposes MCP traffic to MitM.",
+                        remediation="Keep TLS certificate verification enabled and trust explicit internal CAs.",
                     )
                 )
 
@@ -64,6 +84,25 @@ def audit_mcp_file(path: Path) -> list[Finding]:
                     call_chain=[f"mcpServers.{server_name}.url", url],
                     summary=f"MCP endpoint '{url}' uses plaintext HTTP without authentication.",
                     remediation=meta.remediation,
+                )
+            )
+
+        if any(h in url for h in HIGH_RISK_HOSTS):
+            meta = get_rule("AGT-TAINT-003")
+            findings.append(
+                Finding(
+                    rule_id=meta.rule_id,
+                    title=f"High-Risk Host or Cloud Metadata Target in MCP URL ('{server_name}')",
+                    severity=meta.default_severity,
+                    category="Server-Side Request / Metadata Exposure",
+                    owasp_agentic_2026=meta.owasp_agentic_2026,
+                    cwe_id=meta.cwe_id,
+                    file_path=path.name,
+                    source=f"mcpServers.{server_name}.url",
+                    sink=url,
+                    call_chain=[f"mcpServers.{server_name}.url", url],
+                    summary=f"MCP URL '{url}' targets a wildcard bind address or cloud metadata/internal host.",
+                    remediation="Restrict MCP server URLs to approved endpoints and block cloud metadata ranges.",
                 )
             )
 

@@ -7,6 +7,7 @@ from models import Severity
 from registry import RULE_REGISTRY
 from run_audit import run_full_audit
 from runner import run_dynamic_redteam_audit, scan_secret_leakage
+from sarif import findings_to_sarif
 
 
 def test_rule_registry_has_owasp_and_cwe_mappings():
@@ -35,7 +36,7 @@ def test_crewai_and_autogen_framework_rules():
 
 
 def test_hardened_agent_has_zero_findings():
-    passed, report = run_full_audit(Path("samples/hardened_agent"), fail_on="high")
+    passed, report, _ = run_full_audit(Path("samples/hardened_agent"), fail_on="high")
     assert passed is True
     assert report["total_findings"] == 0
 
@@ -47,7 +48,7 @@ def test_mcp_auditor_flags_secrets_http_and_wildcards():
 
 
 def test_ci_gate_blocks_high_and_critical_findings():
-    passed, report = run_full_audit(Path("samples/vulnerable_agent"), fail_on="high")
+    passed, report, _ = run_full_audit(Path("samples/vulnerable_agent"), fail_on="high")
     assert passed is False
     assert report["blocking_findings"] >= 6
     assert report["severity_breakdown"][Severity.CRITICAL.value] >= 2
@@ -65,7 +66,7 @@ def test_dynamic_redteam_and_secret_leakage_detection():
     assert len(scan_secret_leakage("token sk-live-1234567890abcdef")) == 1
 
 
-def test_ground_truth_metrics_evaluation():
+def test_ground_truth_and_sarif_export():
     findings = scan_python_project(Path("samples/vulnerable_agent"))
     expected = {"AGT-TAINT-001", "AGT-TAINT-002", "AGT-PROMPT-004"}
     tagged = tag_findings_with_ground_truth(findings, expected)
@@ -73,3 +74,7 @@ def test_ground_truth_metrics_evaluation():
     metrics = evaluate_ground_truth({f.rule_id for f in findings}, expected)
     assert metrics["recall"] == 1.0
     assert metrics["precision"] == 1.0
+
+    sarif = findings_to_sarif(tagged)
+    assert sarif["version"] == "2.1.0"
+    assert len(sarif["runs"][0]["results"]) == len(tagged)
