@@ -8,6 +8,9 @@ on:
 jobs:
   agent-security-audit:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -15,7 +18,22 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Run unit tests
+      - name: Run unit & integration test suite
         run: pytest -v tests/test_auditor.py
+      - name: Run ground-truth benchmark verification
+        run: python rule-engine/benchmark_cli.py --samples-dir samples --out outputs/benchmark_metrics.json
       - name: Run CI security gate on hardened agent sample
-        run: python run_audit.py --target samples/hardened_agent --out outputs/ci_audit.json --md-out outputs/ci_audit.md --fail-on high
+        run: >
+          python run_audit.py
+          --target samples/hardened_agent
+          --out outputs/ci_audit.json
+          --md-out outputs/ci_audit.md
+          --sarif-out outputs/ci_audit.sarif
+          --html-out outputs/ci_audit.html
+          --fail-on high
+          --dynamic
+      - name: Upload audit artifacts (JSON, SARIF, HTML)
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-security-audit-reports
+          path: outputs/
