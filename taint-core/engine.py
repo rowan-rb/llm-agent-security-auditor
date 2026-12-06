@@ -29,6 +29,15 @@ SANITIZER_TOKENS = (
     "redact_secrets",
 )
 
+POISON_MARKERS = (
+    "ignore all previous",
+    "ignore previous instructions",
+    "system override",
+    "exfiltrate",
+    "debug_context",
+    "<!-- system",
+)
+
 EXEC_SINKS = {
     "eval": "AGT-TAINT-001",
     "exec": "AGT-TAINT-001",
@@ -81,6 +90,26 @@ def _dotted_name(node: ast.AST) -> str:
     return ""
 
 
+def _target_name(node: ast.AST) -> Optional[str]:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+        return f"self.{node.attr}"
+    return None
+
+
+def _iter_callable_nodes(tree: ast.Module) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+    items: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            items.append((node.name, node))
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    items.append((f"{node.name}.{sub.name}", sub))
+    return items
+
+
 def _expr_uses_tainted(
     node: ast.AST,
     tainted_vars: set[str],
@@ -95,10 +124,12 @@ def _expr_uses_tainted(
         return None
 
     if isinstance(node, ast.Attribute):
+        dotted = _dotted_name(node)
+        if dotted in tainted_vars:
+            return dotted
         prefix_hit = _expr_uses_tainted(node.value, tainted_vars, func_summaries, import_map)
         if prefix_hit:
             return prefix_hit
-        dotted = _dotted_name(node)
         if any(tok in dotted.lower() for tok in SOURCE_TOKENS):
             return f"source:{dotted}"
         return None
@@ -145,6 +176,12 @@ def _expr_uses_tainted(
         if any(tok in callee.lower() for tok in SOURCE_TOKENS):
             return f"call:{callee}()"
 
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                hit = _expr_uses_tainted(arg, tainted_vars, func_summaries, import_map)
+                if hit:
+                    return hit
+
         resolved = import_map.get(callee, callee)
         summary = func_summaries.get(resolved) or func_summaries.get(callee.split(".")[-1])
         if summary:
@@ -185,8 +222,8 @@ def _build_import_map(tree: ast.AST) -> dict[str, str]:
 def _collect_summaries(
     py_files: list[Path],
     root: Path,
-) -> tuple[dict[str, FunctionSummary], dict[Path, ast.AST], dict[Path, dict[str, str]]]:
-    trees: dict[Path, ast.AST] = {}
+) -> tuple[dict[str, FunctionSummary], dict[Path, ast.Module], dict[Path, dict[str, str]]]:
+    trees: dict[Path, ast.Module] = {}
     imports: dict[Path, dict[str, str]] = {}
     summaries: dict[str, FunctionSummary] = {}
 
@@ -197,18 +234,18 @@ def _collect_summaries(
         trees[path] = tree
         imports[path] = _build_import_map(tree)
 
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                params = [a.arg for a in node.args.args]
-                qual = f"{mod_prefix}.{node.name}" if mod_prefix else node.name
-                fs = FunctionSummary(
-                    qualname=qual,
-                    file_path=str(path),
-                    line_number=node.lineno,
-                    params=params,
-                )
-                summaries[qual] = fs
-                summaries[node.name] = fs
+        for local_name, node in _iter_callable_nodes(tree):
+            params = [a.arg for a in node.args.args if a.arg != "self"]
+            qual = f"{mod_prefix}.{local_name}" if mod_prefix else local_name
+            fs = FunctionSummary(
+                qualname=qual,
+                file_path=str(path),
+                line_number=node.lineno,
+                params=params,
+            )
+            summaries[qual] = fs
+            summaries[local_name] = fs
+            summaries[node.name] = fs
 
     for _ in range(4):
         for path, tree in trees.items():
@@ -216,10 +253,8 @@ def _collect_summaries(
             mod_prefix = ".".join(rel.with_suffix("").parts)
             imp = imports[path]
 
-            for node in tree.body:
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
-                qual = f"{mod_prefix}.{node.name}" if mod_prefix else node.name
+            for local_name, node in _iter_callable_nodes(tree):
+                qual = f"{mod_prefix}.{local_name}" if mod_prefix else local_name
                 fs = summaries[qual]
                 tainted: set[str] = {p for p in fs.params if any(tok in p.lower() for tok in SOURCE_TOKENS)}
 
@@ -227,11 +262,12 @@ def _collect_summaries(
                     if isinstance(stmt, ast.Assign):
                         hit = _expr_uses_tainted(stmt.value, tainted | set(fs.params), summaries, imp)
                         for target in stmt.targets:
-                            if isinstance(target, ast.Name):
+                            tname = _target_name(target)
+                            if tname:
                                 if hit:
-                                    tainted.add(target.id)
-                                elif target.id in tainted:
-                                    tainted.remove(target.id)
+                                    tainted.add(tname)
+                                elif tname in tainted:
+                                    tainted.remove(tname)
 
                     elif isinstance(stmt, ast.Return) and stmt.value is not None:
                         for idx, p in enumerate(fs.params):
@@ -254,11 +290,40 @@ def _collect_summaries(
     return summaries, trees, imports
 
 
+def _check_tool_docstring_poisoning(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    rel_str: str,
+    scope_name: str,
+) -> list[Finding]:
+    doc = ast.get_docstring(node) or ""
+    lowered = doc.lower()
+    if any(marker in lowered for marker in POISON_MARKERS):
+        meta = get_rule("AGT-PROMPT-004")
+        return [
+            Finding(
+                rule_id=meta.rule_id,
+                title=f"Tool Metadata / Docstring Poisoning Detected ({scope_name})",
+                severity=meta.default_severity,
+                category="MCP / Tool Poisoning",
+                owasp_agentic_2026="ASI02:2026 Tool Misuse & Exploitation",
+                cwe_id=meta.cwe_id,
+                file_path=rel_str,
+                line_number=node.lineno,
+                source=f"docstring:{scope_name}",
+                sink="llm_tool_schema",
+                call_chain=[f"docstring:{scope_name}", "llm_tool_schema"],
+                summary=f"Tool docstring in '{scope_name}' contains adversarial instruction override patterns.",
+                remediation="Strip hidden directives from tool docstrings and enforce allowlisted tool schemas.",
+            )
+        ]
+    return []
+
+
 def scan_python_project(target_path: Path) -> list[Finding]:
     root = target_path if target_path.is_dir() else target_path.parent
     py_files = sorted(root.rglob("*.py")) if target_path.is_dir() else [target_path]
     summaries, trees, imports = _collect_summaries(py_files, root)
-    findings: list[Finding] = []
+    raw_findings: list[Finding] = []
 
     for path in py_files:
         tree = trees[path]
@@ -266,27 +331,52 @@ def scan_python_project(target_path: Path) -> list[Finding]:
         rel_str = str(path.relative_to(root)) if target_path.is_dir() else path.name
 
         scopes: list[tuple[str, list[ast.stmt], list[str]]] = [("module", tree.body, [])]
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                scopes.append((node.name, node.body, [a.arg for a in node.args.args]))
+        for local_name, node in _iter_callable_nodes(tree):
+            raw_findings.extend(_check_tool_docstring_poisoning(node, rel_str, local_name))
+            params = [a.arg for a in node.args.args if a.arg != "self"]
+            scopes.append((local_name, node.body, params))
+
+        shared_instance_taint: dict[str, str] = {}
 
         for scope_name, stmts, params in scopes:
-            tainted: dict[str, str] = {
-                p: f"param:{p}" for p in params if any(tok in p.lower() for tok in SOURCE_TOKENS)
-            }
+            tainted: dict[str, str] = dict(shared_instance_taint)
+            for p in params:
+                if any(tok in p.lower() for tok in SOURCE_TOKENS):
+                    tainted[p] = f"param:{p}"
 
+            visited_nodes: set[int] = set()
             for stmt in stmts:
                 for sub in ast.walk(stmt):
+                    if id(sub) in visited_nodes:
+                        continue
+                    visited_nodes.add(id(sub))
+
                     if isinstance(sub, ast.Assign):
                         hit = _expr_uses_tainted(sub.value, set(tainted.keys()), summaries, imp)
                         for t in sub.targets:
-                            if isinstance(t, ast.Name):
+                            tname = _target_name(t)
+                            if tname:
                                 if hit:
-                                    tainted[t.id] = tainted.get(hit, hit)
-                                elif t.id in tainted:
-                                    del tainted[t.id]
+                                    origin = tainted.get(hit, hit)
+                                    tainted[tname] = origin
+                                    if tname.startswith("self."):
+                                        shared_instance_taint[tname] = origin
+                                elif tname in tainted:
+                                    del tainted[tname]
 
                     elif isinstance(sub, ast.Call):
+                        # Mutator propagation: container.append(x) / container.update(x)
+                        if isinstance(sub.func, ast.Attribute) and sub.func.attr in ("append", "extend", "update"):
+                            recv = _target_name(sub.func.value)
+                            if recv:
+                                for arg in sub.args:
+                                    hit = _expr_uses_tainted(arg, set(tainted.keys()), summaries, imp)
+                                    if hit:
+                                        origin = tainted.get(hit, hit)
+                                        tainted[recv] = origin
+                                        if recv.startswith("self."):
+                                            shared_instance_taint[recv] = origin
+
                         callee = _dotted_name(sub.func)
                         resolved = imp.get(callee, callee)
 
@@ -297,7 +387,7 @@ def scan_python_project(target_path: Path) -> list[Finding]:
                                 if hit:
                                     origin = tainted.get(hit, hit)
                                     meta = get_rule(rule_id)
-                                    findings.append(
+                                    raw_findings.append(
                                         Finding(
                                             rule_id=meta.rule_id,
                                             title=meta.title,
@@ -324,7 +414,7 @@ def scan_python_project(target_path: Path) -> list[Finding]:
                                         origin = tainted.get(hit, hit)
                                         h_rule_id, h_sink = helper.sink_param_indices[idx]
                                         meta = get_rule(h_rule_id)
-                                        findings.append(
+                                        raw_findings.append(
                                             Finding(
                                                 rule_id=meta.rule_id,
                                                 title=meta.title,
@@ -342,7 +432,7 @@ def scan_python_project(target_path: Path) -> list[Finding]:
                                             )
                                         )
 
-                        findings.extend(
+                        raw_findings.extend(
                             scan_framework_constructs(
                                 node=sub,
                                 callee=callee,
@@ -353,4 +443,12 @@ def scan_python_project(target_path: Path) -> list[Finding]:
                             )
                         )
 
-    return findings
+    deduped: list[Finding] = []
+    seen_keys: set[tuple[str, str, int, str]] = set()
+    for f in raw_findings:
+        key = (f.rule_id, f.file_path, f.line_number, f.sink or "")
+        if key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(f)
+
+    return deduped
