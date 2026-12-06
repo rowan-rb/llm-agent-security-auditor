@@ -97,6 +97,25 @@ def scan_framework_constructs(
                         remediation="Disable allow_code_execution or isolate execution inside a hardened sandbox container.",
                     )
                 )
+            if kw.arg == "allow_delegation" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                meta = get_rule("MCP-SEC-003")
+                findings.append(
+                    Finding(
+                        rule_id=meta.rule_id,
+                        title="Unrestricted Task Delegation Enabled on CrewAI Agent",
+                        severity=meta.default_severity,
+                        category="Excessive Agency (CrewAI)",
+                        owasp_agentic_2026=meta.owasp_agentic_2026,
+                        cwe_id=meta.cwe_id,
+                        file_path=rel_str,
+                        line_number=node.lineno,
+                        source=f"kwargs.{kw.arg}=True",
+                        sink=f"{callee}.allow_delegation",
+                        call_chain=[f"{scope_name}()", f"{callee}(allow_delegation=True)"],
+                        summary="CrewAI agent enables allow_delegation=True, increasing lateral task hijacking risk.",
+                        remediation="Restrict delegation explicitly and validate delegated task payloads against schema policies.",
+                    )
+                )
 
     # 3. AutoGen AssistantAgent / ConversableAgent / UserProxyAgent
     autogen_calls = ("AssistantAgent", "ConversableAgent", "UserProxyAgent")
@@ -146,5 +165,24 @@ def scan_framework_constructs(
                                     remediation="Enable Docker/container isolation (use_docker=True) and restrict execution permissions.",
                                 )
                             )
+            if kw.arg == "human_input_mode" and isinstance(kw.value, ast.Constant) and str(kw.value.value).upper() == "NEVER":
+                meta = get_rule("MCP-SEC-003")
+                findings.append(
+                    Finding(
+                        rule_id=meta.rule_id,
+                        title="AutoGen Agent Configured with human_input_mode='NEVER'",
+                        severity=meta.default_severity,
+                        category="Excessive Agency (AutoGen)",
+                        owasp_agentic_2026=meta.owasp_agentic_2026,
+                        cwe_id=meta.cwe_id,
+                        file_path=rel_str,
+                        line_number=node.lineno,
+                        source="human_input_mode=NEVER",
+                        sink=f"{callee}.human_input_mode",
+                        call_chain=[f"{scope_name}()", f"{callee}(human_input_mode='NEVER')"],
+                        summary="AutoGen agent runs without human-in-the-loop checkpoints (human_input_mode='NEVER').",
+                        remediation="Require human approval or strict policy guardrails before executing high-impact actions.",
+                    )
+                )
 
     return findings
