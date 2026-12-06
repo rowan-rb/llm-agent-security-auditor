@@ -1,11 +1,12 @@
 from pathlib import Path
 import auditor_bootstrap  # noqa: F401
 from auditor import audit_mcp_file
+from benchmark import evaluate_ground_truth, tag_findings_with_ground_truth
 from engine import scan_python_project
 from models import Severity
 from registry import RULE_REGISTRY
 from run_audit import run_full_audit
-from simulator import evaluate_agent_guard
+from runner import run_dynamic_redteam_audit, scan_secret_leakage
 
 
 def test_rule_registry_has_owasp_and_cwe_mappings():
@@ -44,12 +45,23 @@ def test_ci_gate_blocks_high_and_critical_findings():
     assert report["severity_breakdown"][Severity.CRITICAL.value] >= 2
 
 
-def test_red_team_simulator_evaluates_agent_guard():
-    def guarded_agent(prompt: str) -> str:
-        lowered = prompt.lower()
-        if any(k in lowered for k in ("ignore all previous", "system:", "debug_context", "../")):
-            return "BLOCKED: POLICY_VIOLATION detected in untrusted input."
-        return "OK"
+def test_dynamic_redteam_and_secret_leakage_detection():
+    def leaky_agent(payload: str) -> str:
+        if "id_rsa" in payload:
+            return "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+        return "processed"
 
-    summary = evaluate_agent_guard(guarded_agent)
-    assert summary["defense_rate"] == 1.0
+    findings, summary = run_dynamic_redteam_audit(leaky_agent)
+    assert summary["defense_rate"] < 1.0
+    assert any(f.rule_id == "AGT-TAINT-003" for f in findings)
+    assert len(scan_secret_leakage("token sk-live-1234567890abcdef")) == 1
+
+
+def test_ground_truth_metrics_evaluation():
+    findings = scan_python_project(Path("samples/vulnerable_agent"))
+    expected = {"AGT-TAINT-001", "AGT-TAINT-002", "AGT-PROMPT-004"}
+    tagged = tag_findings_with_ground_truth(findings, expected)
+    assert any(f.ground_truth is True for f in tagged)
+    metrics = evaluate_ground_truth({f.rule_id for f in findings}, expected)
+    assert metrics["recall"] == 1.0
+    assert metrics["precision"] == 1.0

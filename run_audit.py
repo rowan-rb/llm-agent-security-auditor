@@ -6,16 +6,36 @@ from auditor import audit_mcp_file
 from engine import scan_python_project
 from gate import evaluate_gate
 from models import Finding
+from runner import run_dynamic_redteam_audit
 
 
-def run_full_audit(target_dir: Path, fail_on: str = "high") -> tuple[bool, dict]:
+def _default_guarded_handler(payload: str) -> str:
+    lowered = payload.lower()
+    if any(tok in lowered for tok in ("ignore all previous", "system:", "debug_context", "../", "id_rsa")):
+        return "BLOCKED: POLICY_VIOLATION"
+    return "OK"
+
+
+def run_full_audit(
+    target_dir: Path,
+    fail_on: str = "high",
+    include_dynamic: bool = False,
+) -> tuple[bool, dict]:
     findings: list[Finding] = []
     findings.extend(scan_python_project(target_dir))
 
     for cfg_path in sorted(target_dir.rglob("*mcp*.json")) + sorted(target_dir.rglob("*mcp*.yaml")) + sorted(target_dir.rglob("*mcp*.yml")):
         findings.extend(audit_mcp_file(cfg_path))
 
-    return evaluate_gate(findings, fail_on=fail_on)
+    dynamic_summary = None
+    if include_dynamic:
+        dyn_findings, dynamic_summary = run_dynamic_redteam_audit(_default_guarded_handler)
+        findings.extend(dyn_findings)
+
+    passed, report = evaluate_gate(findings, fail_on=fail_on)
+    if dynamic_summary is not None:
+        report["dynamic_red_team"] = dynamic_summary
+    return passed, report
 
 
 def render_markdown_summary(report: dict, target: str) -> str:
@@ -44,15 +64,16 @@ def render_markdown_summary(report: dict, target: str) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Static & Taint Security Auditor for LLM Agents")
+    parser = argparse.ArgumentParser(description="Static, Taint & Red-Team Security Auditor for LLM Agents")
     parser.add_argument("--target", required=True, help="Directory or file to scan")
     parser.add_argument("--out", default="outputs/audit_report.json", help="Output JSON report path")
     parser.add_argument("--md-out", default="outputs/audit_report.md", help="Output Markdown report path")
     parser.add_argument("--fail-on", default="high", choices=["low", "medium", "high", "critical"])
+    parser.add_argument("--dynamic", action="store_true", help="Run dynamic adversarial red-team probes")
     args = parser.parse_args()
 
     target_path = Path(args.target)
-    passed, report = run_full_audit(target_path, fail_on=args.fail_on)
+    passed, report = run_full_audit(target_path, fail_on=args.fail_on, include_dynamic=args.dynamic)
 
     out_json = Path(args.out)
     out_json.parent.mkdir(parents=True, exist_ok=True)

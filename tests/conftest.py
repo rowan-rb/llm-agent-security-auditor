@@ -9,6 +9,7 @@ for p in [
     ROOT / "rule-engine",
     ROOT / "ci-gate",
     ROOT / "red-team",
+    ROOT / "dynamic-scanner",
 ]:
     s = str(p)
     if s not in sys.path:

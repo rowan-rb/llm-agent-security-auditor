@@ -87,4 +87,26 @@ def audit_mcp_file(path: Path) -> list[Finding]:
                 )
             )
 
+        cmd = str(cfg.get("command") or "")
+        args_list = [str(a) for a in (cfg.get("args") or [])]
+        joined_cmd = f"{cmd} {' '.join(args_list)}".strip()
+        if ("npx" in cmd and "-y" in args_list) or any(tok in joined_cmd for tok in ("&&", "|", ";", "$(", "`")):
+            meta = get_rule("AGT-TAINT-001")
+            findings.append(
+                Finding(
+                    rule_id=meta.rule_id,
+                    title=f"Unpinned or Shell-Chained MCP Stdio Command ('{server_name}')",
+                    severity=meta.default_severity,
+                    category="MCP Execution Boundary",
+                    owasp_agentic_2026="ASI02:2026 Tool Misuse & Exploitation",
+                    cwe_id=meta.cwe_id,
+                    file_path=path.name,
+                    source=f"mcpServers.{server_name}.command",
+                    sink=joined_cmd,
+                    call_chain=[f"mcpServers.{server_name}.command", joined_cmd],
+                    summary=f"MCP stdio command '{joined_cmd}' uses unpinned execution or shell chaining.",
+                    remediation="Pin exact package versions and avoid shell metacharacters or unverified auto-install flags.",
+                )
+            )
+
     return findings

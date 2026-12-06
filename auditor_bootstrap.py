@@ -9,6 +9,7 @@ MODULES = [
     ROOT / "rule-engine",
     ROOT / "ci-gate",
     ROOT / "red-team",
+    ROOT / "dynamic-scanner",
 ]
 
 for mod in MODULES:
