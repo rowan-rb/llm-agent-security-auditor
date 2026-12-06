@@ -11,7 +11,7 @@ from runner import run_dynamic_redteam_audit, scan_secret_leakage
 
 def test_rule_registry_has_owasp_and_cwe_mappings():
     assert len(RULE_REGISTRY) >= 7
-    for rule_id, meta in RULE_REGISTRY.items():
+    for _, meta in RULE_REGISTRY.items():
         assert meta.owasp_agentic_2026.startswith("ASI")
         assert meta.cwe_id.startswith("CWE-")
 
@@ -24,6 +24,14 @@ def test_cross_file_taint_detects_exec_file_and_prompt_injection():
     assert "AGT-PROMPT-004" in rule_ids
     exec_finding = next(f for f in findings if f.rule_id == "AGT-TAINT-001")
     assert any("run_diagnostic_shell()" in hop for hop in exec_finding.call_chain)
+
+
+def test_crewai_and_autogen_framework_rules():
+    vuln_findings = scan_python_project(Path("samples/crewai_autogen_vuln"))
+    assert {f.rule_id for f in vuln_findings} == {"AGT-PROMPT-004", "AGT-TAINT-001"}
+
+    safe_findings = scan_python_project(Path("samples/crewai_autogen_safe"))
+    assert safe_findings == []
 
 
 def test_hardened_agent_has_zero_findings():

@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 import auditor_bootstrap  # noqa: F401
+from framework_rules import scan_framework_constructs
 from models import Finding
 from registry import get_rule
 
@@ -56,15 +57,6 @@ EXFIL_SINKS = {
     "call_mcp_tool": "AGT-TAINT-003",
 }
 
-PROMPT_BUILDER_SINKS = (
-    "SystemMessage",
-    "ChatPromptTemplate.from_messages",
-    "PromptTemplate.from_template",
-    "Agent",
-    "AssistantAgent",
-    "Task",
-)
-
 
 @dataclass
 class FunctionSummary:
@@ -89,7 +81,12 @@ def _dotted_name(node: ast.AST) -> str:
     return ""
 
 
-def _expr_uses_tainted(node: ast.AST, tainted_vars: set[str], func_summaries: dict[str, FunctionSummary], import_map: dict[str, str]) -> Optional[str]:
+def _expr_uses_tainted(
+    node: ast.AST,
+    tainted_vars: set[str],
+    func_summaries: dict[str, FunctionSummary],
+    import_map: dict[str, str],
+) -> Optional[str]:
     if isinstance(node, ast.Name):
         if node.id in tainted_vars:
             return node.id
@@ -176,7 +173,10 @@ def _build_import_map(tree: ast.AST) -> dict[str, str]:
     return mapping
 
 
-def _collect_summaries(py_files: list[Path], root: Path) -> tuple[dict[str, FunctionSummary], dict[Path, ast.AST], dict[Path, dict[str, str]]]:
+def _collect_summaries(
+    py_files: list[Path],
+    root: Path,
+) -> tuple[dict[str, FunctionSummary], dict[Path, ast.AST], dict[Path, dict[str, str]]]:
     trees: dict[Path, ast.AST] = {}
     imports: dict[Path, dict[str, str]] = {}
     summaries: dict[str, FunctionSummary] = {}
@@ -184,7 +184,7 @@ def _collect_summaries(py_files: list[Path], root: Path) -> tuple[dict[str, Func
     for path in py_files:
         rel = path.relative_to(root)
         mod_prefix = ".".join(rel.with_suffix("").parts)
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
         trees[path] = tree
         imports[path] = _build_import_map(tree)
 
@@ -201,7 +201,6 @@ def _collect_summaries(py_files: list[Path], root: Path) -> tuple[dict[str, Func
                 summaries[qual] = fs
                 summaries[node.name] = fs
 
-    # Fixed-point propagation across functions and files (3 passes)
     for _ in range(3):
         for path, tree in trees.items():
             rel = path.relative_to(root)
@@ -214,7 +213,6 @@ def _collect_summaries(py_files: list[Path], root: Path) -> tuple[dict[str, Func
                 qual = f"{mod_prefix}.{node.name}" if mod_prefix else node.name
                 fs = summaries[qual]
                 tainted: set[str] = {p for p in fs.params if any(tok in p.lower() for tok in SOURCE_TOKENS)}
-                param_origin: dict[str, int] = {p: i for i, p in enumerate(fs.params)}
 
                 for stmt in ast.walk(node):
                     if isinstance(stmt, ast.Assign):
@@ -222,18 +220,11 @@ def _collect_summaries(py_files: list[Path], root: Path) -> tuple[dict[str, Func
                         if hit:
                             for target in stmt.targets:
                                 if isinstance(target, ast.Name):
-                                    if hit in param_origin:
-                                        param_origin[target.id] = param_origin[hit]
-                                    if hit in tainted or hit.startswith(("source:", "call:")) or "->" in hit:
-                                        tainted.add(target.id)
-                                    elif hit in param_origin:
-                                        # Conditional on param taint
-                                        tainted.add(target.id)
+                                    tainted.add(target.id)
 
                     elif isinstance(stmt, ast.Return) and stmt.value is not None:
                         for idx, p in enumerate(fs.params):
-                            test_set = {p}
-                            if _expr_uses_tainted(stmt.value, test_set, summaries, imp):
+                            if _expr_uses_tainted(stmt.value, {p}, summaries, imp):
                                 fs.tainted_param_indices.add(idx)
                         direct_hit = _expr_uses_tainted(stmt.value, tainted, summaries, imp)
                         if direct_hit and direct_hit not in fs.params:
@@ -288,7 +279,6 @@ def scan_python_project(target_path: Path) -> list[Finding]:
                         callee = _dotted_name(sub.func)
                         resolved = imp.get(callee, callee)
 
-                        # 1. Direct dangerous sinks
                         rule_id = EXEC_SINKS.get(callee) or FILE_SINKS.get(callee) or EXFIL_SINKS.get(callee)
                         if rule_id:
                             for arg in sub.args:
@@ -314,7 +304,6 @@ def scan_python_project(target_path: Path) -> list[Finding]:
                                         )
                                     )
 
-                        # 2. Interprocedural / cross-file helper sink calls
                         helper = summaries.get(resolved) or summaries.get(callee.split(".")[-1])
                         if helper and helper.sink_param_indices:
                             for idx, arg in enumerate(sub.args):
@@ -342,31 +331,15 @@ def scan_python_project(target_path: Path) -> list[Finding]:
                                             )
                                         )
 
-                        # 3. Direct prompt injection into framework system/agent constructors
-                        if any(callee.endswith(p_sink) for p_sink in PROMPT_BUILDER_SINKS):
-                            all_args = list(sub.args) + [kw.value for kw in sub.keywords if kw.arg in ("content", "system_message", "backstory", "goal", "template")]
-                            for arg in all_args:
-                                if isinstance(arg, (ast.JoinedStr, ast.BinOp)):
-                                    hit = _expr_uses_tainted(arg, set(tainted.keys()), summaries, imp)
-                                    if hit:
-                                        origin = tainted.get(hit, hit)
-                                        meta = get_rule("AGT-PROMPT-004")
-                                        findings.append(
-                                            Finding(
-                                                rule_id=meta.rule_id,
-                                                title=meta.title,
-                                                severity=meta.default_severity,
-                                                category=meta.category,
-                                                owasp_agentic_2026=meta.owasp_agentic_2026,
-                                                cwe_id=meta.cwe_id,
-                                                file_path=rel_str,
-                                                line_number=sub.lineno,
-                                                source=origin,
-                                                sink=callee,
-                                                call_chain=[origin, f"{scope_name}()", callee],
-                                                summary=f"Untrusted input '{origin}' is interpolated directly into prompt constructor '{callee}'.",
-                                                remediation=meta.remediation,
-                                            )
-                                        )
+                        findings.extend(
+                            scan_framework_constructs(
+                                node=sub,
+                                callee=callee,
+                                rel_str=rel_str,
+                                scope_name=scope_name,
+                                tainted=tainted,
+                                expr_uses_tainted=lambda expr: _expr_uses_tainted(expr, set(tainted.keys()), summaries, imp),
+                            )
+                        )
 
     return findings
