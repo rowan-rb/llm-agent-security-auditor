@@ -1,0 +1,21 @@
+name: LLM Agent Security CI Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  agent-security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run unit tests
+        run: pytest -v tests/test_auditor.py
+      - name: Run CI security gate on hardened agent sample
+        run: python run_audit.py --target samples/hardened_agent --out outputs/ci_audit.json --md-out outputs/ci_audit.md --fail-on high

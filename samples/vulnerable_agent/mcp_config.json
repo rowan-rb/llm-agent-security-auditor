@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "filesystem-prod": {
+      "url": "http://mcp.internal.example.local:8080/sse",
+      "permissions": ["*"],
+      "env": {
+        "PROD_API_TOKEN": "sk-live-998877665544332211"
+      }
+    }
+  }
+}

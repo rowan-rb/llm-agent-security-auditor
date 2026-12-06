@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "docs-reader": {
+      "url": "https://mcp.example.com/sse",
+      "auth": {"type": "bearer", "token_env": "MCP_DOCS_TOKEN"},
+      "permissions": ["search_docs", "read_page"],
+      "env": {
+        "MCP_DOCS_TOKEN": "${MCP_DOCS_TOKEN}"
+      }
+    }
+  }
+}
